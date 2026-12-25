@@ -1,0 +1,12 @@
+id = "opencode-limits"
+name = "OpenCode Limits Widget"
+version = "0.1.0"
+contract = "1.22"
+description = "Runs the OpenCode Limits taskbar widget while OpenCode Desktop is running"
+entry = "init.js"
+app = "app.js"
+os = ["windows"]
+capabilities = ["process"]
+authors = ["bill35c"]
+license = "MIT"
+homepage = "https://github.com/bill35c/opencode-taskbar-widget"

@@ -1,0 +1,26 @@
+{
+  "name": "opencode-taskbar-widget",
+  "version": "0.1.0",
+  "description": "OpenCode Limits taskbar widget with an OpenCode Desktop host plugin",
+  "license": "MIT",
+  "author": "bill35c",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bill35c/opencode-taskbar-widget.git"
+  },
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.cjs"
+  },
+  "files": [
+    "gui",
+    "scripts/postinstall.cjs",
+    "dist/opencode-limits.exe",
+    "dist/WebView2Loader.dll",
+    "README.md",
+    "README.ru.md",
+    "LICENSE"
+  ]
+}
