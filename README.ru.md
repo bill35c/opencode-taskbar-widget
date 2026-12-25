@@ -294,8 +294,8 @@ Desktop (авто-респавна при открытом OpenCode нет).
 **Установка вручную**
 
 1. Распакуйте/скопируйте релиз (или репо) так, чтобы были доступны `dist\` и `gui\`.
-2. Запустите `dist\install-opencode-plugin.cmd`: он копирует `gui\plugin.toml` и `gui\app.js`
-   в `%USERPROFILE%\.config\opencode\plugins\opencode-limits\`, а виджет
+2. Запустите `dist\install-opencode-plugin.cmd`: он копирует `gui\plugin.toml`, `gui\app.js` и
+   `gui\init.js` в `%USERPROFILE%\.config\opencode\plugins\opencode-limits\`, а виджет
    (`opencode-limits.exe` + `WebView2Loader.dll`) — в
    `%APPDATA%\rune-opencode.stable\plugin-data\opencode-limits\` и `%LOCALAPPDATA%\dev.opencode.limits\bin\`.
 3. Перезапустите OpenCode Desktop и подтвердите плагин «OpenCode Limits Widget», если
@@ -303,19 +303,27 @@ Desktop (авто-респавна при открытом OpenCode нет).
    не нужна — уберите её из Startup, чтобы не было двух экземпляров.
 4. `dist\uninstall-opencode-plugin.cmd` удаляет папку плагина и скопированные файлы.
 
-**Установка через репозиторий**
+**Установка через репозиторий (пакет)**
+
+Репозиторий одновременно является пакетом плагина OpenCode: в `package.json` экспортируется
+`./gui-experimental` → `./gui/plugin.toml`, а `postinstall` копирует виджет в каталог данных
+плагина. В версиях OpenCode, где работает установка Git-пакетов:
 
 ```
 opencode plugin add github:bill35c/opencode-taskbar-widget
 ```
 
-В `package.json` экспортируется `./gui-experimental` → `./gui/plugin.toml`, а `postinstall`
-копирует виджет в каталог данных плагина. После установки перезапустите OpenCode Desktop
-и подтвердите плагин. Если после git-установки виджет не стартовал — один раз запустите
-`install-opencode-plugin.cmd` (он положит exe туда же). Для локального чекаута:
-`opencode plugin add <путь>` или папка плагина в `plugins` в `opencode.json(c)`; при
+После установки перезапустите OpenCode Desktop и подтвердите плагин.
+
+**Известная проблема (проверено на OpenCode Desktop 2.6.7, Windows):**
+`opencode plugin add github:...` падает ещё до установки с
+`NpmInstallFailedError: ... git dep preparation failed` /
+`Unrecognized flag: --force in command opencode` — это ошибка подготовки Git-зависимостей
+в CLI OpenCode, а не в этом пакете. Если вы на неё наткнулись, используйте ручную установку
+выше (`dist\install-opencode-plugin.cmd`) — это рекомендуемый и проверенный способ. При
 разработке OpenCode Desktop поддерживает `--plugin-dir <папка>`, `--plugin-hot`,
-`--plugin-index`.
+`--plugin-index` (`opencode plugin add <путь>` в CLI 2.6.7 не принимается — только
+npm-реестр и Git-спецификаторы).
 
 Логи: `%APPDATA%\rune-opencode.stable\plugin-data\opencode-limits\plugin.log` (диагностика
 app-half плагина) и `%LOCALAPPDATA%\dev.opencode.limits\widget.log` (строки `managed mode`).

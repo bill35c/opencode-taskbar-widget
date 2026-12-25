@@ -301,8 +301,8 @@ is started again (no auto-respawn while OpenCode stays open).
 **Install manually**
 
 1. Extract/copy the release (or repo) so that `dist\` and `gui\` are available.
-2. Run `dist\install-opencode-plugin.cmd`: it copies `gui\plugin.toml` + `gui\app.js`
-   into `%USERPROFILE%\.config\opencode\plugins\opencode-limits\` and the widget
+2. Run `dist\install-opencode-plugin.cmd`: it copies `gui\plugin.toml`, `gui\app.js` and
+   `gui\init.js` into `%USERPROFILE%\.config\opencode\plugins\opencode-limits\` and the widget
    (`opencode-limits.exe` + `WebView2Loader.dll`) into
    `%APPDATA%\rune-opencode.stable\plugin-data\opencode-limits\` and `%LOCALAPPDATA%\dev.opencode.limits\bin\`.
 3. Restart OpenCode Desktop; approve the "OpenCode Limits Widget" plugin if asked
@@ -310,19 +310,26 @@ is started again (no auto-respawn while OpenCode stays open).
    needed with the plugin — remove it from Startup to avoid two instances.
 4. `dist\uninstall-opencode-plugin.cmd` removes the plugin folder/files.
 
-**Install through the repository**
+**Install through the repository (package)**
+
+The repository is also an OpenCode plugin package: `package.json` exports
+`./gui-experimental` → `./gui/plugin.toml` and its `postinstall` script copies the widget
+into the plugin data directory. In OpenCode versions that support Git plugin installation:
 
 ```
 opencode plugin add github:bill35c/opencode-taskbar-widget
 ```
 
-The package `package.json` exports `./gui-experimental` → `./gui/plugin.toml` and its
-`postinstall` script copies the widget into the plugin data directory. Then restart
-OpenCode Desktop and approve the plugin. If the widget does not start after a git
-install, run `install-opencode-plugin.cmd` once (it puts the exe in the same place).
-For a local checkout use `opencode plugin add <path>` or add the plugin folder to
-`plugins` in `opencode.json(c)`; during development OpenCode Desktop supports
-`--plugin-dir <folder>`, `--plugin-hot`, `--plugin-index`.
+Then restart OpenCode Desktop and approve the plugin.
+
+**Known issue (tested with OpenCode Desktop 2.6.7 on Windows):** `opencode plugin add github:...`
+fails before installing with `NpmInstallFailedError: ... git dep preparation failed` /
+`Unrecognized flag: --force in command opencode` — a bug in the CLI's Git dependency
+preparation, not in this package. If you hit it, use the manual install above
+(`dist\install-opencode-plugin.cmd`); it is the recommended and tested way. For development
+OpenCode Desktop supports `--plugin-dir <folder>`, `--plugin-hot`, `--plugin-index`
+(`opencode plugin add <path>` is not accepted by the 2.6.7 CLI — only npm registry and Git
+specifiers).
 
 Logs: `%APPDATA%\rune-opencode.stable\plugin-data\opencode-limits\plugin.log` (plugin
 app-half diagnostics) and `%LOCALAPPDATA%\dev.opencode.limits\widget.log` (`managed mode`
