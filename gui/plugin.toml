@@ -1,6 +1,6 @@
 id = "opencode-limits"
 name = "OpenCode Limits Widget"
-version = "0.1.0"
+version = "0.1.1"
 contract = "1.22"
 description = "Runs the OpenCode Limits taskbar widget while OpenCode Desktop is running"
 entry = "init.js"

@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>OpenCode · Лимиты</title>
 <style>
@@ -563,6 +564,8 @@ function updateTabDots() {
 
 function resetText() {
   const w = S.windows && S.windows[winKey];
+  // resetsAt is 0 while the window has not started (no paid Go usage);
+  // the 5h window is started by paid requests only, free models do not count
   $('resetVal').textContent = w && w.resetsAt ? fmtDur(w.resetsAt - Date.now()) : '--:--:--';
 }
 

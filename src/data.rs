@@ -51,6 +51,77 @@ pub fn log(msg: &str) {
 pub const DEFAULT_CRED_SQL: &str =
     "SELECT value FROM credential WHERE integration_id = 'opencode' AND active = 1 LIMIT 1";
 
+/// The only endpoint allowed to receive the OpenCode OAuth token. Configurable
+/// URLs (`status_url`, `fallback_usage_url`) are validated against this host,
+/// HTTPS and the default port before a request is made.
+const ALLOWED_API_HOST: &str = "opencode.ai";
+
+fn endpoint_error() -> String {
+    tr(
+        "URL должен быть https://opencode.ai/... (только HTTPS, хост opencode.ai)",
+        "URL must be https://opencode.ai/... (HTTPS and host opencode.ai only)",
+    )
+}
+
+/// Validates a configured endpoint: https, host exactly `opencode.ai`, no userinfo,
+/// no non-default port, no whitespace/control characters.
+fn validate_api_endpoint(raw: &str) -> Result<(), String> {
+    let url = raw.trim();
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(endpoint_error());
+    }
+    let rest = url
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .ok_or_else(endpoint_error)?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return Err(endpoint_error());
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if port == "443" => h,
+        Some(_) => return Err(endpoint_error()),
+        None => authority,
+    };
+    if !host.eq_ignore_ascii_case(ALLOWED_API_HOST) {
+        return Err(endpoint_error());
+    }
+    Ok(())
+}
+
+/// Shortens a URL for logs/errors: keeps scheme://host/path, drops userinfo, query and fragment.
+fn redact_url(raw: &str) -> String {
+    let s = raw.trim();
+    let (scheme, rest) = match s.find("://") {
+        Some(i) => (&s[..i + 3], &s[i + 3..]),
+        None => ("", s),
+    };
+    let end = rest.find(['?', '#', ' ', '\t', '\r', '\n']).unwrap_or(rest.len());
+    let mut hp = &rest[..end];
+    if let Some(at) = hp.find('@') {
+        hp = &hp[at + 1..];
+    }
+    format!("{scheme}{hp}")
+}
+
+/// `credential_sql` from config.json may only be a single read-only SELECT/WITH query
+/// (the database is opened read-only as well).
+fn validate_credential_sql(sql: &str) -> Result<&str, String> {
+    let s = sql.trim();
+    let s = s.strip_suffix(';').map(str::trim_end).unwrap_or(s);
+    let head = s.get(..s.len().min(6)).unwrap_or("").to_ascii_uppercase();
+    if s.contains(';') || !(head.starts_with("SELECT") || head.starts_with("WITH")) {
+        return Err(tr(
+            "credential_sql: разрешён только один SELECT-запрос",
+            "credential_sql: only a single SELECT query is allowed",
+        )
+        .to_string());
+    }
+    Ok(s)
+}
+
 #[derive(Clone)]
 pub struct Config {
     /// Путь к opencode.db; "" — путь по умолчанию (%USERPROFILE%\.local\share\opencode\opencode.db)
@@ -354,7 +425,7 @@ pub fn read_cred() -> Result<Cred, String> {
     let sql = if c.credential_sql.trim().is_empty() {
         DEFAULT_CRED_SQL
     } else {
-        c.credential_sql.trim()
+        validate_credential_sql(&c.credential_sql)?
     };
     let raw: String = db
         .query_row(sql, [], |r| r.get(0))
@@ -410,17 +481,28 @@ fn meter(w: &Value) -> Value {
     let used = micro_to_usd(w.get("usedMicroCents").unwrap_or(&Value::Null));
     let limit = micro_to_usd(w.get("limitMicroCents").unwrap_or(&Value::Null));
     let pct = if limit > 0.0 { used / limit * 100.0 } else { 0.0 };
+    // A window with zero paid usage has not started: free models do not spend Go
+    // limits, so the server's meter window times (if already ticking) are hidden.
+    let (starts_at, resets_at) = if used > 0.0 {
+        (
+            parse_iso_ms(w.get("startsAt").and_then(Value::as_str).unwrap_or("")),
+            parse_iso_ms(w.get("resetsAt").and_then(Value::as_str).unwrap_or("")),
+        )
+    } else {
+        (0, 0)
+    };
     json!({
         "used": used,
         "limit": limit,
         "pctUsed": pct,
-        "startsAt": parse_iso_ms(w.get("startsAt").and_then(Value::as_str).unwrap_or("")),
-        "resetsAt": parse_iso_ms(w.get("resetsAt").and_then(Value::as_str).unwrap_or("")),
+        "startsAt": starts_at,
+        "resetsAt": resets_at,
     })
 }
 
 /// Запасной эндпоинт (например /zen/go/v1/usage): только проценты и время сброса, без сумм.
 fn fetch_fallback_usage(url: &str, cred: &Cred) -> Result<Usage, String> {
+    validate_api_endpoint(url)?;
     let mut req = ureq::get(url)
         .header("Authorization", &format!("Bearer {}", cred.access))
         .header("Accept", "application/json");
@@ -429,6 +511,8 @@ fn fetch_fallback_usage(url: &str, cred: &Cred) -> Result<Usage, String> {
     }
     let mut resp = req
         .config()
+        .https_only(true)
+        .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
         .call()
@@ -445,6 +529,8 @@ fn fetch_fallback_usage(url: &str, cred: &Cred) -> Result<Usage, String> {
         let pct = node.get("percent").and_then(Value::as_f64).unwrap_or(0.0);
         let reset = parse_iso_ms(node.get("resetsAt").and_then(Value::as_str).unwrap_or(""));
         let start = if window_ms > 0 && reset > window_ms { reset - window_ms } else { 0 };
+        // Zero usage = window has not started (free models do not spend limits).
+        let (start, reset) = if pct > 0.0 { (start, reset) } else { (0, 0) };
         // limit=0 — сигнал фронтенду показывать проценты, а не деньги
         json!({
             "used": pct,
@@ -467,6 +553,7 @@ fn fetch_fallback_usage(url: &str, cred: &Cred) -> Result<Usage, String> {
 
 fn fetch_primary(cred: &Cred) -> Result<Usage, String> {
     let c = cfg();
+    validate_api_endpoint(&c.status_url)?;
     let mut req = ureq::get(c.status_url.as_str())
         .header("Authorization", &format!("Bearer {}", cred.access))
         .header("Accept", "application/json");
@@ -475,6 +562,8 @@ fn fetch_primary(cred: &Cred) -> Result<Usage, String> {
     }
     let mut resp = req
         .config()
+        .https_only(true)
+        .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
         .call()
@@ -553,7 +642,10 @@ pub fn fetch_usage(cred: &Cred) -> Result<Usage, String> {
             if !c.fallback_usage_url.is_empty() {
                 match fetch_fallback_usage(&c.fallback_usage_url, cred) {
                     Ok(u) => {
-                        log(&format!("primary usage failed ({primary_err}); used fallback {}", c.fallback_usage_url));
+                        log(&format!(
+                            "primary usage failed ({primary_err}); used fallback {}",
+                            redact_url(&c.fallback_usage_url)
+                        ));
                         Ok(u)
                     }
                     Err(fb_err) => Err(format!("{primary_err}; {fb_err}")),
@@ -577,6 +669,31 @@ pub struct Local {
     pub models: Vec<Value>,
     pub models_scope: String,
     pub sessions_today: u32,
+    /// Start / reset of the 5-hour Go window derived from paid Go requests in the local DB
+    /// (0 when there is no active paid window); free models do not start the timer.
+    pub paid_5h_start: i64,
+    pub paid_5h_resets: i64,
+}
+
+const FIVE_HOURS_MS: i64 = 5 * 3600 * 1000;
+
+/// Derives the 5-hour window from paid Go requests (`opencode-go/*`, non-free):
+/// the first paid request starts a 5-hour window; a paid request at/after
+/// `window_start + 5h` starts the next window; messages inside a running window
+/// do not move its start. Returns `(startsAt, resetsAt)` or `(0, 0)` if no paid
+/// window is running at `now`.
+fn paid_five_hour_window(timestamps: &[i64], now: i64) -> (i64, i64) {
+    let mut start = 0i64;
+    for &ts in timestamps {
+        if start == 0 || ts - start >= FIVE_HOURS_MS {
+            start = ts;
+        }
+    }
+    if start > 0 && now >= start && now - start < FIVE_HOURS_MS {
+        (start, start + FIVE_HOURS_MS)
+    } else {
+        (0, 0)
+    }
 }
 
 fn tokens_total(data: &Value) -> u64 {
@@ -846,6 +963,28 @@ pub fn read_local() -> Result<Local, String> {
     let req_peak = hist.iter().copied().max().unwrap_or(0) as f32;
     let tok_peak = tok_hist.iter().copied().max().unwrap_or(0) as f64;
 
+    // 5-часовое окно для таймера: только платные Go-модели (opencode-go/*, не *-free).
+    // Free-модели и другие провайдеры не запускают таймер, но остаются в активности/моделях.
+    let paid_5h = {
+        let since = now - 24 * 3600 * 1000;
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT time_created FROM session_message
+                 WHERE type = 'assistant' AND time_created > ?1 AND time_created <= ?2
+                   AND json_valid(data)
+                   AND lower(COALESCE(json_extract(data, '$.model.providerID'), '')) = 'opencode-go'
+                   AND lower(COALESCE(json_extract(data, '$.model.id'), '')) NOT LIKE '%-free'
+                 ORDER BY time_created ASC",
+            )
+            .map_err(|e| format!("prepare paid window: {e}"))?;
+        let stamps: Vec<i64> = stmt
+            .query_map(params![since, now], |r| r.get::<_, i64>(0))
+            .map_err(|e| format!("query paid window: {e}"))?
+            .flatten()
+            .collect();
+        paid_five_hour_window(&stamps, now)
+    };
+
     Ok(Local {
         hist,
         req_min: req_avg,
@@ -855,5 +994,123 @@ pub fn read_local() -> Result<Local, String> {
         models: models_json(&model_map, &models_scope),
         models_scope,
         sessions_today,
+        paid_5h_start: paid_5h.0,
+        paid_5h_resets: paid_5h.1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_allowlist() {
+        assert!(validate_api_endpoint("https://opencode.ai/console/api/go/status").is_ok());
+        assert!(validate_api_endpoint("HTTPS://opencode.ai/zen/go/v1/usage").is_ok());
+        assert!(validate_api_endpoint("https://opencode.ai:443/console/api/go/status").is_ok());
+        for bad in [
+            "https://evil.example/status",
+            "http://opencode.ai/console/api/go/status",
+            "https://opencode.ai.evil.example/status",
+            "https://evil.example/opencode.ai",
+            "https://user:pass@opencode.ai/status",
+            "https://opencode.ai:8443/status",
+            "https://opencode.ai@evil.example/status",
+            "https://opencode.ai\\@evil.example/status",
+            "file:///C:/x",
+            "",
+            "https://opencode.ai/status with space",
+        ] {
+            assert!(validate_api_endpoint(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn url_redaction() {
+        assert_eq!(
+            redact_url("https://opencode.ai/zen/go/v1/usage?token=secret#frag"),
+            "https://opencode.ai/zen/go/v1/usage"
+        );
+        assert_eq!(
+            redact_url("https://user:pass@opencode.ai/path?x=1"),
+            "https://opencode.ai/path"
+        );
+        assert_eq!(
+            redact_url("https://opencode.ai/console/api/go/status"),
+            "https://opencode.ai/console/api/go/status"
+        );
+    }
+
+    #[test]
+    fn unused_window_has_no_timer() {
+        let empty = json!({
+            "usedMicroCents": "0",
+            "limitMicroCents": "1200000000",
+            "startsAt": "2026-12-25T01:00:00.000Z",
+            "resetsAt": "2026-12-25T05:00:00.000Z"
+        });
+        let m = meter(&empty);
+        assert_eq!(m["used"].as_f64(), Some(0.0));
+        assert_eq!(m["startsAt"].as_i64(), Some(0));
+        assert_eq!(m["resetsAt"].as_i64(), Some(0));
+
+        let used = json!({
+            "usedMicroCents": "500000000",
+            "limitMicroCents": "1200000000",
+            "startsAt": "2026-12-25T01:00:00.000Z",
+            "resetsAt": "2026-12-25T05:00:00.000Z"
+        });
+        let m = meter(&used);
+        assert!(m["used"].as_f64().unwrap() > 0.0);
+        assert!(m["startsAt"].as_i64().unwrap() > 0);
+        assert!(m["resetsAt"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn paid_five_hour_window_logic() {
+        let h = 3600 * 1000i64;
+        let now = 10_000_000_000i64;
+        assert_eq!(paid_five_hour_window(&[], now), (0, 0));
+        // one paid request starts the window
+        assert_eq!(paid_five_hour_window(&[now - h], now), (now - h, now + 4 * h));
+        // requests inside a running window do not move its start
+        assert_eq!(
+            paid_five_hour_window(&[now - 4 * h, now - h], now),
+            (now - 4 * h, now + h)
+        );
+        // a gap of >= 5h starts a new window
+        assert_eq!(
+            paid_five_hour_window(&[now - 7 * h, now - 2 * h], now),
+            (now - 2 * h, now + 3 * h)
+        );
+        // start, request inside, request after reset -> the third opens a new window
+        assert_eq!(
+            paid_five_hour_window(&[now - 9 * h, now - 5 * h + 60_000, now - 3 * h], now),
+            (now - 3 * h, now + 2 * h)
+        );
+        // expired window
+        assert_eq!(paid_five_hour_window(&[now - 6 * h], now), (0, 0));
+        // exactly at the boundary a new window starts
+        assert_eq!(
+            paid_five_hour_window(&[now - 6 * h, now - h], now),
+            (now - h, now + 4 * h)
+        );
+    }
+
+    #[test]
+    fn credential_sql_guard() {
+        assert!(validate_credential_sql("SELECT value FROM credential WHERE active = 1 LIMIT 1").is_ok());
+        assert!(validate_credential_sql("SELECT 1;").is_ok());
+        assert!(validate_credential_sql("WITH x AS (SELECT 1) SELECT * FROM x").is_ok());
+        for bad in [
+            "DELETE FROM credential",
+            "SELECT 1; DROP TABLE credential",
+            "PRAGMA table_info(credential)",
+            "ATTACH DATABASE 'x' AS y",
+            "UPDATE credential SET value='x'",
+            "",
+        ] {
+            assert!(validate_credential_sql(bad).is_err(), "must reject {bad}");
+        }
+    }
 }

@@ -97,6 +97,19 @@ enum UserEvent {
 fn build_json(s: &Snap) -> Value {
     let local = s.local.as_ref();
     let usage = s.usage.as_ref();
+    // 5h timer: the window starts at the first paid Go request in the local DB
+    // (opencode-go/*, non-free); free models do not start the timer. Dollar
+    // amounts still come from the API; week/month windows are untouched.
+    let mut windows = usage.map(|u| u.windows.clone());
+    if let (Some(w), Some(l)) = (windows.as_mut(), local) {
+        if l.paid_5h_resets > 0 {
+            if let Some(five) = w.get_mut("5h").and_then(Value::as_object_mut) {
+                five.insert("startsAt".into(), json!(l.paid_5h_start));
+                five.insert("resetsAt".into(), json!(l.paid_5h_resets));
+                five.insert("localTimer".into(), json!(true));
+            }
+        }
+    }
     json!({
         "updatedAt": data::now_ms(),
         "account": {
@@ -104,7 +117,7 @@ fn build_json(s: &Snap) -> Value {
             "org": if s.org.is_empty() { "Personal" } else { &s.org },
             "plan": usage.map(|u| u.plan.clone()).unwrap_or_default(),
         },
-        "windows": usage.map(|u| u.windows.clone()),
+        "windows": windows,
         "models": local.map(|l| l.models.clone()).unwrap_or_default(),
         "modelsScope": local.map(|l| l.models_scope.clone()).unwrap_or_default(),
         "rates": {
@@ -515,20 +528,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = if let Ok(custom) = std::env::var("OC_LIMITS_ARGS") {
         custom
     } else if std::env::var_os("OC_LIMITS_GPU").is_some() {
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection".to_string()
+        "--disable-features=msWebOOUI,msPdfOOUI".to_string()
     } else {
         // single-process + software rendering: 3 процесса вместо 7 и ~75 МБ private memory
-        "--single-process --disable-gpu --disable-crash-reporter --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection".to_string()
+        "--single-process --disable-gpu --disable-crash-reporter --disable-features=msWebOOUI,msPdfOOUI".to_string()
     };
+    // The panel is a single embedded document: only the initial NavigateToString load
+    // (reported as a data:text/html URL) is allowed; any later navigation is blocked.
+    let first_nav = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let nav_guard = first_nav.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut web_ctx)
         .with_html(include_str!("../web/index.html"))
         .with_background_color((32, 33, 36, 255))
         .with_additional_browser_args(args.as_str())
         .with_browser_accelerator_keys(false)
         .with_default_context_menus(false)
+        .with_navigation_handler(move |uri| {
+            nav_guard.swap(false, std::sync::atomic::Ordering::SeqCst)
+                && (uri.is_empty() || uri.starts_with("data:text/html") || uri == "about:blank")
+        })
+        .with_new_window_req_handler(|_uri, _features| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
-            let _ = ipc_proxy.send_event(UserEvent::Ipc(body));
+            // IPC messages are tiny JSON objects (ready / refresh / live / settings / hide)
+            if body.len() <= 4096 {
+                let _ = ipc_proxy.send_event(UserEvent::Ipc(body));
+            }
         })
         .build(&window)?;
 

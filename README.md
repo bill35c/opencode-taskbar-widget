@@ -134,6 +134,12 @@ GET with `Authorization: Bearer <access>`, `x-org-id: <orgID>`,
 `startsAt`, `resetsAt` (100,000,000 micro-cents = $1), plus `access.startsAt`
 (start of the monthly period). Polled every 60 s (configurable); when the panel is
 opened — no more than once in 8 s.
+The 5-hour reset countdown is computed locally from `opencode.db`: the window starts at
+the first paid Go request (`opencode-go/*`, non-`-free`) and lasts 5 hours; free requests
+(`opencode/*-free`) and models of other providers do not start it. While there is no
+active paid window the countdown shows `--:--:--`. The dollar amounts still come from the
+API; if the server itself started its 5h meter on a free request, the server meter may
+reset earlier than the local countdown.
 
 **3. Activity and models — from `opencode.db` (read-only)**
 - `session_message` with `type='assistant'` for the last hour: `data.model.{id, providerID}`
@@ -144,7 +150,9 @@ opened — no more than once in 8 s.
 - `session_v2`: number of sessions with `time_updated >=` local midnight — "Sessions today".
 - "Requests" are assistant messages including every tool call step and sub-session,
   i.e. an agent activity metric, not billable requests. Model shares are token-based,
-  not money-based.
+  not money-based. Hourly pace and activity include all models (including free ones);
+  dollar limits come from the usage API, while the 5-hour window timer is derived
+  locally from paid Go requests.
 
 **4. Model logos**
 SVGs are downloaded from `models.dev/logos/*.svg` once at build time and embedded
@@ -190,10 +198,10 @@ with defaults. UTF-8 with or without BOM is supported. An empty string means the
 | Key | Default | Purpose |
 |---|---|---|
 | `db_path` | `""` → `%USERPROFILE%\.local\share\opencode\opencode.db` | path to the OpenCode database |
-| `status_url` | `https://opencode.ai/console/api/go/status` | limits endpoint |
-| `fallback_usage_url` | `""` | fallback percent endpoint (e.g. `https://opencode.ai/zen/go/v1/usage`), used when the primary fails; requires a Bearer key; the panel then shows percentages |
+| `status_url` | `https://opencode.ai/console/api/go/status` | limits endpoint; must be `https://opencode.ai/...` (HTTPS, host `opencode.ai`, default port, no userinfo — otherwise the request is rejected before the token is sent) |
+| `fallback_usage_url` | `""` | fallback percent endpoint, e.g. `https://opencode.ai/zen/go/v1/usage` (same URL restrictions); used when the primary fails; requires a Bearer key; the panel then shows percentages |
 | `org_header` | `x-org-id` | organization header name |
-| `credential_sql` | `""` → built-in SQL | query returning the credential JSON from the DB |
+| `credential_sql` | `""` → built-in SQL | query returning the credential JSON from the DB; only a single read-only `SELECT`/`WITH` query is accepted |
 | `access_token_env` | `""` | environment variable name holding a ready Bearer token (DB not needed) |
 | `org_id`, `org_name`, `email` | `""` | manual metadata overrides |
 | `usage_poll_seconds` | `60` (min 15) | limits poll interval, seconds |
@@ -243,18 +251,32 @@ WebView2 profile: `%LOCALAPPDATA%\dev.opencode.limits\webview2\`.
 - The app contains and stores no credentials: the token is read from the OpenCode
   database into memory and sent only to `opencode.ai` in the `Authorization` header
   together with `x-org-id`. Tokens/emails are never written to logs (the log contains
-  limit amounts, timestamps and errors only).
-- The only outbound traffic is the limits request (HTTPS, rustls, certificate
-  validation). Everything else (activity, models, sessions) is read locally from
-  `opencode.db` (read-only).
-- The panel page loads no external resources (everything is embedded); WebView
-  navigation and context menus are disabled; HTML output is escaped.
+  limit amounts, timestamps and errors only; configured URLs are logged without
+  userinfo, query or fragment).
+- The only outbound traffic is the limits request (HTTPS only, rustls, certificate
+  validation, no redirects). `status_url` and `fallback_usage_url` from the config are
+  validated before use: the scheme must be `https`, the host must be exactly
+  `opencode.ai`, the port must be the default one and userinfo is rejected — so the
+  OAuth token can never be sent to another host. Everything else (activity, models,
+  sessions) is read locally from `opencode.db` (read-only).
+- The panel page loads no external resources (everything is embedded) and carries a
+  strict CSP (`default-src 'none'`); WebView2 navigation to any other document and new
+  windows are blocked, context menus and accelerator keys are disabled, HTML output is
+  escaped, and IPC accepts only the small allowlisted message set (`ready`, `refresh`,
+  `live`, `settings`, `hide`).
+- The OpenCode Desktop plugin (`gui/app.js`) launches only
+  `%APPDATA%\rune-opencode.stable\plugin-data\opencode-limits\opencode-limits.exe`
+  (no configurable path, no `LOCALAPPDATA`/PATH guesses, no `cmd.exe` fallback);
+  `plugin.log` contains only minimal lifecycle messages.
+- `config.json` is part of the trust boundary: `credential_sql` accepts only a single
+  read-only `SELECT`/`WITH` query, and the value of `access_token_env` is never logged.
 - `opencode.db` (table `credential`) and `opencode.json` with API keys are your local
   secrets — do not attach them to anything you publish. `widget.log` and the WebView2
   profile may also contain account/spend information — do not publish them.
 - The build is not code-signed — SmartScreen may warn on first launch.
 - The internal console API (`console/api/go/status`) is undocumented and may change;
-  use `status_url` / `fallback_usage_url` in the config in such cases.
+  use `status_url` / `fallback_usage_url` in the config in such cases (still limited to
+  `https://opencode.ai/...`).
 
 ---
 
@@ -294,9 +316,10 @@ is started again (no auto-respawn while OpenCode stays open).
 - The OpenCode plugin JS runtime has no `process` / `__dirname`, so the plugin looks
   for the exe in `App.PluginDataDir()`:
   `%APPDATA%\rune-opencode.stable\plugin-data\opencode-limits\opencode-limits.exe`
-  (and `WebView2Loader.dll` next to it). `config.json` for a managed run is created
-  there as well (next to the exe); the usual `%LOCALAPPDATA%\dev.opencode.limits\config.json`
-  fallback still applies.
+  (and `WebView2Loader.dll` next to it). Only that file is launched — there is no
+  configurable path and no `cmd.exe` fallback. `config.json` for a managed run is
+  created there as well (next to the exe); the usual
+  `%LOCALAPPDATA%\dev.opencode.limits\config.json` fallback still applies.
 
 **Install manually**
 
@@ -350,6 +373,9 @@ cargo build --release
 
 After building, place `WebView2Loader.dll` next to `opencode-limits.exe` (it comes from
 the `webview2-com-sys` crate, the `x64` folder). Final files live in `dist/`.
+
+Unit tests: `cargo test` — endpoint allowlist, URL redaction, paid 5-hour window logic
+(including zero-usage timer) and `credential_sql` guard.
 
 Logo assets are already generated and included: `assets/logos/*.svg` and the rasters in
 `assets/logos/raster/*.bgra` (with the SVG symbols embedded into `web/index.html`); no
